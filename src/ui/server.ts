@@ -126,6 +126,12 @@ const CONFIG_DOCS: Record<string, string> = {
   RELAY_URL: "Relay WebSocket URL - same as WS_URL when running the WS runner.",
   WS_TOKEN: "WebSocket relay token/JWT - refreshed automatically by --auto-token (per env).",
   WS_MODE: "WS message mode: text (relay) or audio (raw socket).",
+  WS_CHAT_TYPE: "Handshake chatType, default chat_assistant (empty = omit).",
+  WS_AUDIO_CODEC: "Handshake audioCodec, default opus (empty = omit).",
+  WS_SESSION_MODE: "Handshake sessionMode, default chat (empty = omit).",
+  WS_RECEIVE_SPEECH: "Handshake receive_speech_response: true/false, default false (empty = omit).",
+  WS_AGENT_CONFIG_AR: 'Handshake agentConfig for Arabic, JSON - default {"language":"ARABIC","dialect":"JORDANIAN"} (empty = omit).',
+  WS_AGENT_CONFIG_EN: 'Handshake agentConfig for English, JSON - default {"language":"ENGLISH","dialect":null} (empty = omit).',
   WS_SETTLE_MS: "How long to wait for a reply to settle per WS turn (ms).",
   WS_TURN_TIMEOUT_MS: "Hard timeout for one WS turn (ms); longer questions need more headroom.",
   WS_INTER_TURN_MS: "Pause between WS turns (ms).",
@@ -184,6 +190,7 @@ const CONFIG_GROUPS: { header: string; keys: string[] }[] = [
     keys: [
       "APP_URL", "LOGIN_PATH", "APP_LOCALE", "ZILLA_AGENT_ID_AR", "ZILLA_AGENT_ID_EN",
       "WS_URL", "RELAY_URL", "WS_TOKEN", "WS_MODE",
+      "WS_CHAT_TYPE", "WS_AUDIO_CODEC", "WS_SESSION_MODE", "WS_RECEIVE_SPEECH", "WS_AGENT_CONFIG_AR", "WS_AGENT_CONFIG_EN",
       "WS_SETTLE_MS", "WS_TURN_TIMEOUT_MS", "WS_INTER_TURN_MS", "WS_CONFIRM_MS",
       "WS_CONNECT_TIMEOUT_MS", "WS_CONNECT_ATTEMPTS", "WS_CONNECT_STAGGER_MS", "WS_SESSION_ATTEMPTS",
     ],
@@ -289,10 +296,195 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+// --- question / session files (data/questions/<topic>/*.json, data/sessions/<topic>/*.json)
+function listQuestionFiles(): Record<string, any[]> {
+  const topics: Record<string, any[]> = {};
+  const QUESTIONS_DIR = path.join(DATA_DIR, "questions");
+  if (fs.existsSync(QUESTIONS_DIR)) {
+    for (const topic of fs.readdirSync(QUESTIONS_DIR).sort()) {
+      const topicDir = path.join(QUESTIONS_DIR, topic);
+      if (!fs.statSync(topicDir).isDirectory()) continue;
+      const files: any[] = [];
+      for (const f of fs
+        .readdirSync(topicDir)
+        .filter((x: string) => x.endsWith(".json") && !x.endsWith(".chunks.json"))
+        .sort()) {
+        const questions = readJson(path.join(topicDir, f)) || [];
+        const ar = questions.filter((q: any) => q.language === "ar").length;
+        const en = questions.filter((q: any) => q.language === "en").length;
+        files.push({
+          name: f.replace(".json", ""),
+          file: `questions/${topic}/${f}`,
+          arQuestions: ar,
+          enQuestions: en,
+          totalQuestions: questions.length,
+        });
+      }
+      topics[topic] = files;
+    }
+  }
+  return topics;
+}
+
+function listSessionFiles(): Record<string, any[]> {
+  const topics: Record<string, any[]> = {};
+  if (fs.existsSync(SESSIONS_DIR)) {
+    for (const topic of fs.readdirSync(SESSIONS_DIR)) {
+      const topicDir = path.join(SESSIONS_DIR, topic);
+      if (!fs.statSync(topicDir).isDirectory()) continue;
+      const files: any[] = [];
+      for (const f of fs.readdirSync(topicDir).filter((x: string) => x.endsWith(".json"))) {
+        const sessions = readJson(path.join(topicDir, f)) || [];
+        const ar = sessions.filter((s: any) => s.language === "ar").length;
+        const en = sessions.filter((s: any) => s.language === "en").length;
+        const totalQ = sessions.reduce((a: number, s: any) => a + (s.turns || 0), 0);
+        files.push({
+          name: f.replace(".json", ""),
+          file: `sessions/${topic}/${f}`,
+          arSessions: ar,
+          enSessions: en,
+          totalSessions: sessions.length,
+          totalQuestions: totalQ,
+        });
+      }
+      topics[topic] = files;
+    }
+  }
+  return topics;
+}
+
+// --- runs / captures / exports, newest first --------------------------------
+function stampOf(f: string): string {
+  const m = f.match(/(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d+)?Z?)/);
+  return m ? m[1] : "";
+}
+
+// sourceReport sits in the capture's header, before the (large) records array —
+// read just the first few KB instead of parsing hundreds of MB on every refresh.
+function captureSourceReport(file: string): string | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(4096);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const m = buf.toString("utf8", 0, n).match(/"sourceReport"\s*:\s*"([^"]+)"/);
+    if (m) return m[1];
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+  const src = readJson(file)?.sourceReport; // header layout changed — fall back to a full parse
+  return src ? String(src) : null;
+}
+
+function listRuns(limit = 20): any[] {
+  let runFiles: string[] = [];
+  let dataFiles: string[] = [];
+  try { runFiles = fs.readdirSync(RUNS_DIR).filter((f) => /^run-results-.*\.json$/.test(f)); } catch { /* no runs yet */ }
+  try { dataFiles = fs.readdirSync(DATA_DIR); } catch { /* no data dir */ }
+  // captured-answers records which run it came from (sourceReport); an export
+  // shares its capture's stamp (claude-export-<capture stamp>.json).
+  const captureByRun = new Map<string, string>();
+  for (const f of dataFiles.filter((x) => /^captured-answers-.*\.json$/.test(x)).sort()) {
+    const src = captureSourceReport(path.join(DATA_DIR, f));
+    if (src) captureByRun.set(path.basename(src), f);
+  }
+  const exports = new Set(dataFiles.filter((x) => /^claude-export-.*\.json$/.test(x)));
+  return runFiles
+    .sort((a, b) => stampOf(b).localeCompare(stampOf(a)))
+    .slice(0, limit)
+    .map((f) => {
+      const r = readJson(path.join(RUNS_DIR, f)) || {};
+      const captured = captureByRun.get(f) || null;
+      const exportFile = captured ? `claude-export-${stampOf(captured)}.json` : null;
+      return {
+        file: f,
+        stamp: r.stamp || stampOf(f),
+        mode: r.scheduling?.type || "",
+        sessions: r.sessions ?? null,
+        passed: r.passed ?? null,
+        failed: r.failed ?? null,
+        wallMs: r.wallMs ?? null,
+        captured,
+        exported: exportFile && exports.has(exportFile) ? exportFile : null,
+        merged: Array.isArray(r.mergedFrom),
+      };
+    });
+}
+
+// --- rerun failed sessions ----------------------------------------------------
+// Repeats run as "<id>#<n>"; the sessions file only knows the base id.
+const baseSessionId = (id: string): string => id.replace(/#\d+$/, "");
+
+// The run report doesn't record its sessions file — find the one holding every id.
+// RAM guard + launch stagger only matter when each session is a browser:
+// CallRunner ("ui") reads LAUNCH_STAGGER_MS, the web-chat mode ("chat") runs in
+// the WS runner, which staggers by WS_CONNECT_STAGGER_MS. ws/relay keep defaults.
+function browserModeEnv(mode: string, minRam: number, stagger: number): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (mode !== "ui" && mode !== "chat") return env;
+  if (Number.isFinite(minRam) && minRam > 0) env.MIN_FREE_RAM_GB = String(minRam);
+  if (Number.isFinite(stagger) && stagger >= 0) env[mode === "ui" ? "LAUNCH_STAGGER_MS" : "WS_CONNECT_STAGGER_MS"] = String(stagger);
+  return env;
+}
+
+// The sessions files that together hold every id (a run may span several
+// sub-topics); null if any id is in none of them.
+function findSessionsFiles(ids: string[]): string[] | null {
+  const left = new Set(ids);
+  const found: string[] = [];
+  for (const files of Object.values(listSessionFiles())) {
+    for (const f of files) {
+      const sessions = readJson(path.join(DATA_DIR, f.file)) || [];
+      const hits = sessions.filter((s: any) => left.has(s.session_id));
+      if (!hits.length) continue;
+      for (const s of hits) left.delete(s.session_id);
+      found.push(`data/${f.file}`);
+      if (!left.size) return found;
+    }
+  }
+  return null;
+}
+
+// Write run-results-<now>.json: the base run's results with each failed session
+// replaced by its rerun result — when the rerun passed or got at least as many
+// replies. Capture matches artifacts by conversationId, so mixing runs is safe.
+function mergeRerun(baseFile: string, rerunPath: string): string {
+  const base = readJson(path.join(RUNS_DIR, baseFile));
+  const rerun = readJson(path.resolve(ROOT, rerunPath));
+  if (!base || !rerun) throw new Error("could not read base or rerun report");
+  const byId = new Map<string, any>((rerun.results || []).map((r: any) => [r.session_id, r]));
+  let replaced = 0;
+  const results = base.results.map((r: any) => {
+    const again = byId.get(baseSessionId(r.session_id));
+    if (r.passed || !again) return r;
+    if (!again.passed && (again.replies || 0) < (r.replies || 0)) return r;
+    replaced++;
+    return { ...again, session_id: r.session_id };
+  });
+  const passed = results.filter((r: any) => r.passed).length;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const out = {
+    ...base,
+    stamp,
+    sessions: results.length,
+    passed,
+    failed: results.length - passed,
+    wallMs: (base.wallMs || 0) + (rerun.wallMs || 0),
+    mergedFrom: [baseFile, path.basename(rerunPath)],
+    results,
+  };
+  const outPath = path.join(RUNS_DIR, `run-results-${stamp}.json`);
+  fs.writeFileSync(outPath, JSON.stringify(out, null, 2));
+  return path.relative(ROOT, outPath);
+}
+
 // --- status ------------------------------------------------------------------
 function status(): any {
-  const qs = readJson(path.join(DATA_DIR, "questions.json"));
-  const sessions = readJson(path.join(DATA_DIR, "sessions.json"));
+  const qFiles = Object.values(listQuestionFiles()).flat();
+  const sFiles = Object.values(listSessionFiles()).flat();
+  const sum = (arr: any[], k: string) => arr.reduce((a, x) => a + (x[k] || 0), 0);
   let wavCount = 0;
   try {
     wavCount = fs.readdirSync(WAV_DIR).filter((f) => f.endsWith(".wav")).length;
@@ -305,16 +497,15 @@ function status(): any {
   const cap = capFile ? readJson(capFile) : null;
   const evFile = newest(/^eval-results-.*\.json$/);
   const ev = evFile ? readJson(evFile) : null;
-  const byLang = (arr: any[]) =>
-    arr.reduce((a: Record<string, number>, x: any) => {
-      a[x.language] = (a[x.language] || 0) + 1;
-      return a;
-    }, {});
+  const expFile = newest(/^claude-export-.*\.json$/);
+  const exp = expFile ? readJson(expFile) : null;
   return {
-    questions: Array.isArray(qs) ? qs.length : null,
-    questionsByLang: Array.isArray(qs) ? byLang(qs) : {},
-    sessions: Array.isArray(sessions) ? sessions.length : null,
-    sessionsByLang: Array.isArray(sessions) ? byLang(sessions) : {},
+    questions: sum(qFiles, "totalQuestions"),
+    questionsByLang: { ar: sum(qFiles, "arQuestions"), en: sum(qFiles, "enQuestions") },
+    questionFiles: qFiles.length,
+    sessions: sum(sFiles, "totalSessions"),
+    sessionsByLang: { ar: sum(sFiles, "arSessions"), en: sum(sFiles, "enSessions") },
+    sessionFiles: sFiles.length,
     wav: wavCount,
     run: run
       ? { file: path.basename(runFile!), sessions: run.sessions, passed: run.passed, failed: run.failed, wallMs: run.wallMs }
@@ -322,7 +513,10 @@ function status(): any {
     captured: cap
       ? { file: path.basename(capFile!), totalTurns: cap.totalTurns, answered: cap.answered, unanswered: cap.unanswered, avgLatencyMs: cap.avgLatencyMs, avgLatencyFirstAudioChunkMs: cap.avgLatencyFirstAudioChunkMs }
       : null,
-    eval: ev ? { file: path.basename(evFile!), summary: ev.summary, provider: ev.provider, model: ev.model } : null,
+    export: exp ? { file: path.basename(expFile!), stamp: stampOf(path.basename(expFile!)), records: Array.isArray(exp.records) ? exp.records.length : null } : null,
+    // DeepEval results are named after their capture's stamp, so they compare
+    // directly with the export stamp — an older one is no longer the latest verdict.
+    eval: ev ? { file: path.basename(evFile!), summary: ev.summary, provider: ev.provider, model: ev.model, stale: !!expFile && stampOf(path.basename(evFile!)) < stampOf(path.basename(expFile)) } : null,
   };
 }
 
@@ -369,8 +563,9 @@ function turnsFromSummary(sessionId: string): any[] {
     for (let ci = 0; ci < checks.length; ci++) {
       const check = checks[ci];
       const clipName = check.clip || "";
+      // Browser runs name clips "<NN>_<question_id>.wav"; WS/relay runs store the bare question id.
       const qidMatch = clipName.match(/^\d+_(.+)\.wav$/);
-      const questionId = qidMatch ? qidMatch[1] : "";
+      const questionId = qidMatch ? qidMatch[1] : clipName.replace(/\.wav$/, "");
       const pair = pairs[ci] || { question: { text: "" }, answer: null };
       const agentText = pair.answer && String(pair.answer.text || "").trim()
         ? pair.answer.text
@@ -479,7 +674,15 @@ function killProcessTree(child: any): void {
 // Phases that should auto-trigger capture-answers after successful completion
 const CHAIN_CAPTURE = new Set(["runSessions", "runSessionsWs"]);
 
-function runPhase(phaseId: string, args: string[], res: http.ServerResponse, extraEnv: Record<string, string> = {}): void {
+// afterReport: called with the report the run just wrote; returns the report to
+// capture instead (used by rerun-failed to capture the merged report).
+function runPhase(
+  phaseId: string,
+  args: string[],
+  res: http.ServerResponse,
+  extraEnv: Record<string, string> = {},
+  afterReport?: (reportPath: string) => string,
+): void {
   const cfg = PHASE_BY_ID.get(phaseId);
   if (!cfg) {
     res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
@@ -509,16 +712,26 @@ function runPhase(phaseId: string, args: string[], res: http.ServerResponse, ext
   child.on("close", (code) => {
     done();
     res.write(`\n[exit ${code}]\n`);
-    if (code === 0 && CHAIN_CAPTURE.has(phaseId)) {
-      res.write(`\n--- auto: capture-answers ---\n`);
-      // Capture should read the report this run JUST wrote, not the newest
-      // run-results which may come from an unrelated/older run. The runner
-      // prints `report: <path>` on its last line before exiting.
-      const out = Buffer.concat(childOut).toString("utf8");
-      const m = out.match(/report:\s*([^\r\n]+)/);
-      const reportArg = m && /^run-results-.*\.json$/.test(path.basename(m[1].trim()))
-        ? ["--report", m[1].trim()]
-        : [];
+    // Capture should read the report this run JUST wrote, not the newest
+    // run-results which may come from an unrelated/older run. The runner
+    // prints `report: <path>` on its last line before exiting.
+    const out = Buffer.concat(childOut).toString("utf8");
+    const m = CHAIN_CAPTURE.has(phaseId) ? out.match(/report:\s*([^\r\n]+)/) : null;
+    let reportArg = m && /^run-results-.*\.json$/.test(path.basename(m[1].trim()))
+      ? ["--report", m[1].trim()]
+      : [];
+    if (reportArg.length && afterReport) {
+      try {
+        reportArg = ["--report", afterReport(reportArg[1])];
+      } catch (e) {
+        res.write(`\n[merge failed: ${(e as Error).message} — capturing the rerun on its own]\n`);
+      }
+    }
+    // The runners exit 1 when ANY session failed, but they still write a full
+    // report — capture it so the passing sessions aren't lost. Only a run that
+    // crashed before writing a report (no `report:` line) skips capture.
+    if (CHAIN_CAPTURE.has(phaseId) && (code === 0 || reportArg.length)) {
+      res.write(`\n--- auto: capture-answers${code === 0 ? "" : " (run had failed sessions — capturing what it got)"} ---\n`);
       const capArgs = isWin
         ? ["/c", "npm", "run", "capture-answers", "--", ...reportArg]
         : ["run", "capture-answers", "--", ...reportArg];
@@ -670,64 +883,23 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/session-files") {
-      const topics: Record<string, any[]> = {};
-      if (fs.existsSync(SESSIONS_DIR)) {
-        for (const topic of fs.readdirSync(SESSIONS_DIR)) {
-          const topicDir = path.join(SESSIONS_DIR, topic);
-          if (!fs.statSync(topicDir).isDirectory()) continue;
-          const files: any[] = [];
-          for (const f of fs.readdirSync(topicDir).filter((x: string) => x.endsWith(".json"))) {
-            const sessions = readJson(path.join(topicDir, f)) || [];
-            const ar = sessions.filter((s: any) => s.language === "ar").length;
-            const en = sessions.filter((s: any) => s.language === "en").length;
-            const totalQ = sessions.reduce((a: number, s: any) => a + (s.turns || 0), 0);
-            files.push({
-              name: f.replace(".json", ""),
-              file: `sessions/${topic}/${f}`,
-              arSessions: ar,
-              enSessions: en,
-              totalSessions: sessions.length,
-              totalQuestions: totalQ,
-            });
-          }
-          topics[topic] = files;
-        }
-      }
-      sendJson(res, { topics });
+      sendJson(res, { topics: listSessionFiles() });
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/question-files") {
-      const topics: Record<string, any[]> = {};
-      const QUESTIONS_DIR = path.join(DATA_DIR, "questions");
-      if (fs.existsSync(QUESTIONS_DIR)) {
-        for (const topic of fs.readdirSync(QUESTIONS_DIR).sort()) {
-          const topicDir = path.join(QUESTIONS_DIR, topic);
-          if (!fs.statSync(topicDir).isDirectory()) continue;
-          const files: any[] = [];
-          for (const f of fs
-            .readdirSync(topicDir)
-            .filter((x: string) => x.endsWith(".json") && !x.endsWith(".chunks.json"))
-            .sort()) {
-            const questions = readJson(path.join(topicDir, f)) || [];
-            const ar = questions.filter((q: any) => q.language === "ar").length;
-            const en = questions.filter((q: any) => q.language === "en").length;
-            files.push({
-              name: f.replace(".json", ""),
-              file: `questions/${topic}/${f}`,
-              arQuestions: ar,
-              enQuestions: en,
-              totalQuestions: questions.length,
-            });
-          }
-          topics[topic] = files;
-        }
-      }
-      sendJson(res, { topics });
+      sendJson(res, { topics: listQuestionFiles() });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/runs") {
+      sendJson(res, { runs: listRuns() });
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/run-sessions") {
       const body = JSON.parse(await readBody(req));
-      const file = String(body.file || "").trim();
+      // files: one or more sub-topic sessions files (relative to data/); file: legacy single
+      const files: string[] = (Array.isArray(body.files) ? body.files : [body.file])
+        .map((f: unknown) => String(f || "").trim())
+        .filter(Boolean);
       const lang = String(body.lang || "").trim();
       const totalAr = String(body.totalAr || "0").trim();
       const totalEn = String(body.totalEn || "0").trim();
@@ -739,13 +911,13 @@ const server = http.createServer(async (req, res) => {
       const minRam = parseFloat(String(body.minRam || ""));
       const stagger = parseInt(String(body.stagger || ""), 10);
 
-      if (!file) {
+      if (!files.length || files.some((f) => f.includes(".."))) {
         res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("missing file");
+        res.end(files.length ? "bad file" : "missing file");
         return;
       }
 
-      const args: string[] = ["--file", `data/${file}`];
+      const args: string[] = files.flatMap((f) => ["--file", `data/${f}`]);
       if (lang && lang !== "all") args.push("--sessions", lang);
       args.push("--concurrent-ar", concurrentAr);
       args.push("--concurrent-en", concurrentEn);
@@ -753,12 +925,12 @@ const server = http.createServer(async (req, res) => {
       if (parseInt(totalEn) > 0) args.push("--total-en", totalEn);
       if (parseInt(repeatArg) > 1) args.push("--repeat", repeatArg);
       if (autoToken && (mode === "ws" || mode === "relay")) args.push("--auto-token");
-      const extraEnv: Record<string, string> = {};
-      if (Number.isFinite(minRam) && minRam > 0) extraEnv.MIN_FREE_RAM_GB = String(minRam);
-      if (Number.isFinite(stagger) && stagger >= 0) extraEnv.LAUNCH_STAGGER_MS = String(stagger);
+      const extraEnv = browserModeEnv(mode, minRam, stagger);
 
       if (mode === "ui") {
         runPhase("runSessions", args, res, extraEnv);
+      } else if (mode === "chat") {
+        runPhase("runSessionsWs", [...args, "--browser-chat"], res, extraEnv);
       } else if (mode === "relay") {
         const relayUrl = process.env.RELAY_URL || readEnv().values.RELAY_URL || "";
         if (!relayUrl) {
@@ -769,6 +941,53 @@ const server = http.createServer(async (req, res) => {
         runPhase("runSessionsWs", [...args, "--url", relayUrl], res, extraEnv);
       } else {
         runPhase("runSessionsWs", args, res, extraEnv);
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/rerun-failed") {
+      const body = JSON.parse(await readBody(req));
+      const runFile = String(body.run || "");
+      const fail = (msg: string) => {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(msg);
+      };
+      if (!/^run-results-[\w-]+\.json$/.test(runFile)) return fail("bad run file");
+      const run = readJson(path.join(RUNS_DIR, runFile));
+      if (!run) return fail("run not found: " + runFile);
+      const failedIds = [...new Set<string>((run.results || []).filter((r: any) => !r.passed).map((r: any) => baseSessionId(r.session_id)))];
+      if (!failedIds.length) return fail("this run has no failed sessions");
+      const sessionsFiles = findSessionsFiles(failedIds);
+      if (!sessionsFiles) return fail("no sessions files under data/sessions/ contain all of: " + failedIds.join(", "));
+
+      // Same mode and per-language concurrency as the original run
+      // (types seen: sliding-browser-chat, sliding-/batch-relay, sliding-/batch-/plain-/shared-ws,
+      // batch, mixed[-slot]). Check browser-chat first: "browser" contains "ws".
+      const type = String(run.scheduling?.type || "");
+      const mode = /browser-chat/.test(type) ? "chat" : /relay/.test(type) ? "relay" : /ws/.test(type) ? "ws" : "ui";
+      const args = [
+        ...sessionsFiles.flatMap((f) => ["--file", f]),
+        "--sessions", failedIds.join(","),
+        "--concurrent-ar", String(run.scheduling?.concurrentAR || 1),
+        "--concurrent-en", String(run.scheduling?.concurrentEN || 1),
+      ];
+      if (body.autoToken === true && (mode === "ws" || mode === "relay")) args.push("--auto-token");
+      const extraEnv = browserModeEnv(mode, parseFloat(String(body.minRam || "")), parseInt(String(body.stagger || ""), 10));
+
+      const merge = (rerunReport: string): string => {
+        const merged = mergeRerun(runFile, rerunReport);
+        res.write(`\n--- merged ${path.basename(rerunReport)} into ${runFile} → ${path.basename(merged)} ---\n`);
+        return merged;
+      };
+      if (mode === "ui") {
+        runPhase("runSessions", args, res, extraEnv, merge);
+      } else if (mode === "chat") {
+        runPhase("runSessionsWs", [...args, "--browser-chat"], res, extraEnv, merge);
+      } else if (mode === "relay") {
+        const relayUrl = process.env.RELAY_URL || readEnv().values.RELAY_URL || "";
+        if (!relayUrl) return fail("RELAY_URL is not set in .env");
+        runPhase("runSessionsWs", [...args, "--url", relayUrl], res, extraEnv, merge);
+      } else {
+        runPhase("runSessionsWs", args, res, extraEnv, merge);
       }
       return;
     }

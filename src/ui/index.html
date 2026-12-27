@@ -74,7 +74,7 @@
   .phase-actions .note { font-size: 12px; color: var(--muted); }
 
   /* ---- output console ---- */
-  pre#output, pre#mf-output, pre#au-output, pre#kbf-output, pre#sr-output, pre#bs-output {
+  pre#output, pre#mf-output, pre#au-output, pre#kbf-output, pre#sr-output, pre#bs-output, pre#ce-output {
     background: #0d1117; color: #c9d1d9; padding: 14px; border-radius: 10px; overflow: auto;
     max-height: 280px; font-size: 12px; line-height: 1.5; font-family: Consolas, monospace;
     white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border);
@@ -84,8 +84,8 @@
   table.env { width: 100%; border-collapse: collapse; font-size: 13px; }
   table.env th, table.env td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
   table.env th { font-size: 11px; text-transform: uppercase; color: var(--muted); }
-  table.env input[type=text] { width: 100%; padding: 5px 8px; border: 1px solid var(--input-border); border-radius: 6px; font-family: Consolas, monospace; font-size: 12px; background: var(--input-bg); color: var(--text); }
-  table.env input[type=text]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+  table.env input[type=text], table.env input[type=password] { width: 100%; padding: 5px 8px; border: 1px solid var(--input-border); border-radius: 6px; font-family: Consolas, monospace; font-size: 12px; background: var(--input-bg); color: var(--text); }
+  table.env input[type=text]:focus, table.env input[type=password]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
   table.env tr:hover td { background: var(--card-hover); }
   table.env tr.env-group td { background: var(--surface); font-size: 12px; letter-spacing: .4px; border-top: 2px solid var(--border); }
   table.env tr.env-group td b { color: var(--accent); }
@@ -147,6 +147,9 @@
   .eval-banner { font-size: 12px; color: var(--muted); margin-top: 8px; }
   .sr-mode { padding: 6px 14px; border-radius: 8px; font-size: 12px; font-weight: 700; background: var(--surface); color: var(--muted); border: 1px solid var(--border); cursor: pointer; transition: all .2s; opacity: 0.5; }
   .sr-mode:hover { border-color: var(--accent); color: var(--text); opacity: 0.8; }
+  .sr-subs { display: flex; flex-direction: column; gap: 4px; }
+  .import-row .sr-subs label { width: auto; display: flex; align-items: center; gap: 8px; font-weight: 400; cursor: pointer; }
+  .sr-subs input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); }
   .sr-mode.active { background: var(--accent-dark); color: #fff; border-color: var(--accent-dark); opacity: 1; box-shadow: 0 0 10px var(--accent-glow); }
 
   /* ---- calls tabs ---- */
@@ -391,15 +394,16 @@
           <button id="sr-mode-ws" class="sr-mode" data-mode="ws">🔌 Direct WebSocket</button>
           <button id="sr-mode-relay" class="sr-mode" data-mode="relay">🔁 Relay</button>
           <button id="sr-mode-ui" class="sr-mode active" data-mode="ui">🌐 Browser (CallRunner)</button>
+          <button id="sr-mode-chat" class="sr-mode" data-mode="chat" title="Types each question into the real web chat (Agents → Test) in Chromium">💬 Browser (Chat)</button>
         </div>
       </div>
       <div class="import-row">
         <label>Topic</label>
         <select id="sr-topic"></select>
       </div>
-      <div class="import-row">
-        <label>Sub-topic</label>
-        <select id="sr-subtopic"></select>
+      <div class="import-row" style="align-items:flex-start">
+        <label>Sub-topics</label>
+        <div id="sr-subtopics" class="sr-subs"></div>
       </div>
       <div class="import-row">
         <label>Language</label>
@@ -426,7 +430,7 @@
         <input type="checkbox" id="sr-auto-token" checked style="width:18px;height:18px;accent-color:var(--accent)" />
         <span class="note">Login & refresh WS_TOKEN before running (needs ZILLA_EMAIL + ZILLA_PASSWORD in .env)</span>
       </div>
-      <div class="import-row">
+      <div class="import-row" id="sr-browser-opts">
         <label>Min free RAM (GB)</label>
         <input type="number" id="sr-min-ram" value="1.5" min="0.2" step="0.1" style="width:60px" title="Don't launch a new call when free RAM drops below this — the runner waits (memory guard)" />
         <label style="width:auto;margin-left:16px">Launch stagger (ms)</label>
@@ -444,6 +448,23 @@
     </div>
     <h2 style="margin-top:18px">Session Runner Output</h2>
     <pre id="sr-output"></pre>
+  </section>
+
+  <section id="ce-sec">
+    <h2>Capture &amp; Export</h2>
+    <div class="phase-actions" style="margin-top:0;margin-bottom:10px">
+      <button id="ce-refresh" class="secondary">↻ Refresh</button>
+      <button id="ce-stop" class="secondary">⏹ Stop</button>
+      <span class="note">Recent runs, newest first. <b>Capture</b> pairs a run's questions with Zilla's answers; <b>Export</b> writes the <b>claude-export-*.json</b> you send to Claude to judge.</span>
+    </div>
+    <div style="overflow:auto; max-height: 360px;">
+      <table class="env" id="ce-table">
+        <thead><tr><th>Run</th><th>Mode</th><th>Sessions</th><th>Captured</th><th>Exported</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <h2 style="margin-top:18px">Capture &amp; Export Output</h2>
+    <pre id="ce-output"></pre>
   </section>
 
   <section id="calls-sec">
@@ -591,10 +612,19 @@ function envRow(k) {
   const isSecret = /(KEY|PASSWORD|SECRET|TOKEN)/i.test(k);
   const tr = document.createElement("tr");
   if (isSecret) tr.className = "secret";
+  // Secrets render masked (type=password) so they don't show on screen shares;
+  // 👁 reveals one value. Save still reads .value, so masking changes nothing on disk.
   tr.innerHTML = `
     <td><b>${k}</b></td>
-    <td><input type="text" data-key="${k}" value="${esc(envValues[k])}" /></td>
-    <td>${envDocs[k] ? `<span class="i">i<span class="tip">${esc(envDocs[k])}</span></span>` : ""}</td>`;
+    <td><input type="${isSecret ? "password" : "text"}" data-key="${k}" value="${esc(envValues[k])}" autocomplete="off" /></td>
+    <td style="white-space:nowrap">${isSecret ? `<button class="secondary reveal" title="Show / hide value" style="padding:2px 8px">👁</button> ` : ""}${envDocs[k] ? `<span class="i">i<span class="tip">${esc(envDocs[k])}</span></span>` : ""}</td>`;
+  const reveal = tr.querySelector(".reveal");
+  if (reveal) {
+    reveal.addEventListener("click", () => {
+      const inp = tr.querySelector("input[data-key]");
+      inp.type = inp.type === "password" ? "text" : "password";
+    });
+  }
   return tr;
 }
 function esc(s) {
@@ -675,24 +705,33 @@ async function loadStatus() {
   const cards = $("cards");
   cards.innerHTML = "";
   const items = [
-    ["Questions", s.questions == null ? "—" : s.questions, langText(s.questionsByLang)],
+    ["Questions", s.questions, `${langText(s.questionsByLang)} · ${s.questionFiles} file(s)`],
     ["Audio (wav)", s.wav],
-    ["Sessions", s.sessions == null ? "—" : s.sessions, langText(s.sessionsByLang)],
-    ["Last run", s.run ? `${s.run.passed}/${s.run.sessions} pass · ${(s.run.wallMs / 1000).toFixed(0)}s` : "—"],
-    ["Captured", s.captured ? `${s.captured.answered}/${s.captured.totalTurns} · avg ${s.captured.avgLatencyMs}ms` : "—", s.captured && s.captured.avgLatencyFirstAudioChunkMs != null ? `avg 🎧 ${s.captured.avgLatencyFirstAudioChunkMs}ms (first audio)` : ""],
-    ["Eval (DeepEval)", s.eval ? s.eval.model : "not run yet", s.eval ? evalSummary(s.eval.summary) : ""],
+    ["Sessions", s.sessions, `${langText(s.sessionsByLang)} · ${s.sessionFiles} file(s)`],
+    ["Last run", s.run ? `${s.run.passed}/${s.run.sessions} pass · ${(s.run.wallMs / 1000).toFixed(0)}s` : "—", s.run ? stampText(s.run.file) : ""],
+    ["Captured", s.captured ? `${s.captured.answered}/${s.captured.totalTurns} · avg ${s.captured.avgLatencyMs}ms` : "—", s.captured ? stampText(s.captured.file) + (s.captured.avgLatencyFirstAudioChunkMs != null ? ` · avg 🎧 ${s.captured.avgLatencyFirstAudioChunkMs}ms (first audio)` : "") : ""],
+    ["Export (Claude)", s.export ? `${s.export.records ?? "?"} records` : "not exported yet", s.export ? stampText(s.export.file) : ""],
   ];
+  // DeepEval is only worth a card while it's the latest verdict (not older than the last export).
+  if (s.eval && !s.eval.stale) items.push(["Eval (DeepEval)", s.eval.model, evalSummary(s.eval.summary)]);
   for (const [k, v, sub] of items) {
     const c = document.createElement("div");
     c.className = "card";
     c.innerHTML = `<div class="k">${k}</div><div class="v">${v}${sub ? ` <small>${sub}</small>` : ""}</div>`;
     cards.appendChild(c);
   }
-  $("head-badge").textContent = `questions ${s.questions ?? 0} · sessions ${s.sessions ?? 0} · last run ${s.run ? s.run.passed + "/" + s.run.sessions + " pass" : "—"}`;
+  $("head-badge").textContent = `questions ${s.questions} · sessions ${s.sessions} · last run ${s.run ? s.run.passed + "/" + s.run.sessions + " pass" : "—"}`;
 }
 function langText(obj) {
   if (!obj) return "";
   return Object.entries(obj).map(([l, n]) => `${l}:${n}`).join(" · ");
+}
+// "run-results-2026-11-03T13-59-25-147Z.json" → "Nov 3, 15:59" (local time)
+function stampText(f) {
+  const m = String(f || "").match(/(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})/);
+  if (!m) return "";
+  const d = new Date(`${m[1]}T${m[2]}:${m[3]}:${m[4]}Z`);
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 function fileShort(f) { return f ? f.replace(/^.*-/, "").replace(".json", "") : ""; }
 function evalSummary(summary) {
@@ -783,16 +822,14 @@ function renderSessionList(sessions) {
       openSessionId = s.session_id;
       row.classList.add("open");
       conv.innerHTML = "";
-      await animateSession(s, conv);
+      renderSession(s, conv);
     });
     box.appendChild(row);
     box.appendChild(conv);
   }
 }
 
-function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
-
-async function animateSession(s, conv) {
+function renderSession(s, conv) {
   if (!s.turns || !s.turns.length) {
     conv.innerHTML = '<div class="empty">no captured turns</div>';
     return;
@@ -802,15 +839,7 @@ async function animateSession(s, conv) {
     qBubble.className = "bubble cust";
     qBubble.innerHTML = `<div class="who">Customer · ${t.question_id}</div>${esc(t.question)}`;
     conv.appendChild(qBubble);
-    await sleep(650);
 
-    const typing = document.createElement("div");
-    typing.className = "typing";
-    typing.innerHTML = "<span></span><span></span><span></span>";
-    conv.appendChild(typing);
-    await sleep(900 + Math.random() * 700);
-
-    typing.remove();
     const aBubble = document.createElement("div");
     aBubble.className = "bubble agent" + (t.responded === false ? " no-reply" : "");
     const answerText = t.responded === false
@@ -854,7 +883,6 @@ async function animateSession(s, conv) {
         conv.appendChild(rbox);
       }
     }
-    await sleep(350);
   }
 }
 
@@ -940,44 +968,63 @@ async function loadSessionFiles() {
 
 function updateSrSubtopics() {
   const topic = $("sr-topic").value;
-  const subSel = $("sr-subtopic");
-  subSel.innerHTML = '<option value="">(select sub-topic)</option>';
-  if (!topic || !sessionFiles[topic]) return;
+  const box = $("sr-subtopics");
+  box.innerHTML = "";
+  if (!topic || !sessionFiles[topic]) { updateSrInfo(); return; }
   for (const f of sessionFiles[topic]) {
-    const o = document.createElement("option");
-    o.value = f.file;
-    o.textContent = `${f.name} — ${f.totalSessions} sessions (${f.arSessions} ar + ${f.enSessions} en), ${f.totalQuestions} questions`;
-    subSel.appendChild(o);
+    const lbl = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = f.file;
+    cb.addEventListener("change", updateSrInfo);
+    lbl.append(cb, `${f.name} — ${f.totalSessions} sessions (${f.arSessions} ar + ${f.enSessions} en), ${f.totalQuestions} questions`);
+    box.appendChild(lbl);
   }
   updateSrInfo();
 }
 
+// Checked sub-topic files, in list order (= run order).
+function srSelectedFiles() {
+  return [...document.querySelectorAll("#sr-subtopics input:checked")].map((cb) => cb.value);
+}
+
 function updateSrInfo() {
-  const file = $("sr-subtopic").value;
+  const files = srSelectedFiles();
   const lang = $("sr-lang").value;
   const concAr = parseInt($("sr-concurrent-ar").value) || 1;
   const concEn = parseInt($("sr-concurrent-en").value) || 1;
   const repeat = Math.max(parseInt($("sr-repeat").value) || 1, 1);
   const info = $("sr-info");
-  if (!file) { info.textContent = "Select a sub-topic to see details."; return; }
+  if (!files.length) { info.textContent = "Select one or more sub-topics to see details."; return; }
   const topic = $("sr-topic").value;
-  const f = sessionFiles[topic]?.find((x) => x.file === file);
-  if (!f) return;
+  const picked = (sessionFiles[topic] || []).filter((x) => files.includes(x.file));
+  if (!picked.length) return;
+  const sum = (k) => picked.reduce((n, f) => n + (f[k] || 0), 0);
+  const arSessions = sum("arSessions"), enSessions = sum("enSessions");
+  const totalSessions = sum("totalSessions"), totalQuestions = sum("totalQuestions");
   const totalAr = parseInt($("sr-total-ar").value) || 0;
   const totalEn = parseInt($("sr-total-en").value) || 0;
-  let arCount = totalAr > 0 ? Math.min(totalAr, f.arSessions) : f.arSessions;
-  let enCount = totalEn > 0 ? Math.min(totalEn, f.enSessions) : f.enSessions;
+  let arCount = totalAr > 0 ? Math.min(totalAr, arSessions) : arSessions;
+  let enCount = totalEn > 0 ? Math.min(totalEn, enSessions) : enSessions;
   if (lang === "ar") { enCount = 0; }
   else if (lang === "en") { arCount = 0; }
   const total = (arCount + enCount) * repeat;
   const batches = Math.max(Math.ceil(arCount / concAr), Math.ceil(enCount / concEn));
-  const modeLabel = srMode === "ws" ? "Direct WebSocket" : srMode === "relay" ? "Relay" : "Browser (CallRunner)";
-  info.textContent = `${modeLabel} — ${total} call(s) (AR:${arCount} conc:${concAr} + EN:${enCount} conc:${concEn})${repeat > 1 ? ` ×${repeat} repeat` : ""} — ~${batches} wave(s) — ~${total * 10} questions`;
+  const modeLabel = srMode === "ws" ? "Direct WebSocket" : srMode === "relay" ? "Relay" : srMode === "chat" ? "Browser (Chat)" : "Browser (CallRunner)";
+  const perSession = totalSessions ? totalQuestions / totalSessions : 0;
+  // The runner caps concurrency at the session count per language (before repeat).
+  const effConc = Math.min(concAr, arCount) + Math.min(concEn, enCount);
+  info.textContent = `${modeLabel} — ${picked.length} sub-topic(s) — ${total} call(s) (AR:${arCount} conc:${concAr} + EN:${enCount} conc:${concEn})${repeat > 1 ? ` ×${repeat} repeat` : ""} — up to ${effConc} at once — ~${batches} wave(s) — ~${Math.round(total * perSession)} questions (${+perSession.toFixed(1)}/session)`;
+}
+
+function updateSrModeOpts() {
+  // each session is a real browser in both browser modes
+  $("sr-browser-opts").style.display = srMode === "ui" || srMode === "chat" ? "" : "none";
 }
 
 async function runSessionRunner() {
-  const file = $("sr-subtopic").value;
-  if (!file) { $("sr-status").textContent = "Pick a sub-topic first"; return; }
+  const files = srSelectedFiles();
+  if (!files.length) { $("sr-status").textContent = "Pick at least one sub-topic first"; return; }
   srRunning = true;
   $("sr-run").disabled = true;
   $("sr-stop").disabled = false;
@@ -988,7 +1035,7 @@ async function runSessionRunner() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        file,
+        files,
         lang: $("sr-lang").value,
         totalAr: $("sr-total-ar").value,
         totalEn: $("sr-total-en").value,
@@ -1012,6 +1059,7 @@ async function runSessionRunner() {
     $("sr-status").textContent = "Done ✓";
     loadStatus();
     loadCalls();
+    loadRuns();
   } catch (err) {
     $("sr-status").textContent = "Error: " + err.message;
   } finally {
@@ -1037,11 +1085,12 @@ document.querySelectorAll(".sr-mode").forEach((btn) => {
     document.querySelectorAll(".sr-mode").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     srMode = btn.dataset.mode;
+    updateSrModeOpts();
     updateSrInfo();
   });
 });
+updateSrModeOpts();
 $("sr-topic").addEventListener("change", updateSrSubtopics);
-$("sr-subtopic").addEventListener("change", updateSrInfo);
 $("sr-lang").addEventListener("change", updateSrInfo);
 $("sr-total-ar").addEventListener("input", updateSrInfo);
 $("sr-total-en").addEventListener("input", updateSrInfo);
@@ -1050,6 +1099,91 @@ $("sr-concurrent-en").addEventListener("input", updateSrInfo);
 $("sr-repeat").addEventListener("input", updateSrInfo);
 $("sr-run").addEventListener("click", runSessionRunner);
 $("sr-stop").addEventListener("click", stopSessionRunner);
+
+// --- Capture & Export panel ---------------------------------------------------
+async function loadRuns() {
+  const tbody = $("ce-table").querySelector("tbody");
+  try {
+    const { runs } = await (await fetch("/api/runs")).json();
+    tbody.innerHTML = "";
+    if (!runs.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">No runs yet — run some sessions first.</td></tr>';
+      return;
+    }
+    for (const r of runs) {
+      const tr = document.createElement("tr");
+      const failed = r.failed ? ` <span class="pill fail">${r.failed} failed</span>` : "";
+      tr.innerHTML = `
+        <td title="${esc(r.file)}"><b>${stampText(r.file)}</b></td>
+        <td>${esc(r.mode)}${r.merged ? ' <span class="pill muted" title="Original run with its failed sessions replaced by a rerun">🔁 merged</span>' : ""}</td>
+        <td>${r.passed ?? "?"}/${r.sessions ?? "?"} pass${failed}</td>
+        <td>${r.captured ? `<span class="pill pass" title="${esc(r.captured)}">✓ ${stampText(r.captured)}</span>` : '<span class="pill muted">not yet</span>'}</td>
+        <td>${r.exported ? `<span class="pill pass" title="${esc(r.exported)}">✓</span>` : '<span class="pill muted">not yet</span>'}</td>
+        <td style="white-space:nowrap">
+          <button class="secondary" data-capture="${esc(r.file)}">📥 ${r.captured ? "Re-capture" : "Capture"}</button>
+          <button data-export="${esc(r.captured || "")}" ${r.captured ? "" : "disabled title=\"Capture this run first\""}>📤 ${r.exported ? "Re-export" : "Export"}</button>
+          ${r.failed ? `<button class="secondary" data-rerun="${esc(r.file)}" data-failed="${r.failed}" title="Run only the failed sessions again (same mode), merge them into this run, then capture">🔁 Rerun failed (${r.failed})</button>` : ""}
+        </td>`;
+      tbody.appendChild(tr);
+    }
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty">Could not load runs: ${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function runCeStep(endpoint, body) {
+  const out = $("ce-output");
+  out.textContent = "";
+  document.querySelectorAll("#ce-table button").forEach((b) => (b.disabled = true));
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) out.textContent = `HTTP ${res.status}: `;
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      out.textContent += dec.decode(value, { stream: true });
+      autoScroll(out);
+    }
+  } catch (err) {
+    out.textContent += "\n[fetch error] " + err.message + "\n";
+  }
+  await loadRuns();
+  loadStatus();
+  loadCalls();
+}
+
+$("ce-table").addEventListener("click", (e) => {
+  const cap = e.target.closest("button[data-capture]");
+  if (cap) return runCeStep("/api/run", { phase: "captureAnswers", args: ["--report", "data/runs/" + cap.dataset.capture] });
+  const exp = e.target.closest("button[data-export]");
+  if (exp && exp.dataset.export) return runCeStep("/api/run", { phase: "evaluate", args: ["--export", "--report", "data/" + exp.dataset.export] });
+  const rerun = e.target.closest("button[data-rerun]");
+  if (rerun) {
+    if (!confirm(`Rerun the ${rerun.dataset.failed} failed session(s) of this run against live Zilla, then merge and capture?`)) return;
+    // Token / RAM settings come from the Session Runner panel.
+    runCeStep("/api/rerun-failed", {
+      run: rerun.dataset.rerun,
+      autoToken: $("sr-auto-token").checked,
+      minRam: $("sr-min-ram").value,
+      stagger: $("sr-stagger").value,
+    });
+  }
+});
+$("ce-refresh").addEventListener("click", loadRuns);
+$("ce-stop").addEventListener("click", async () => {
+  try {
+    const j = await (await fetch("/api/stop", { method: "POST" })).json();
+    $("ce-output").textContent += `\n[stop — ${j.stopped} process(es) killed]\n`;
+  } catch (e) {
+    $("ce-output").textContent += "\n[stop failed] " + e.message + "\n";
+  }
+});
 
 // --- Build Sessions panel ----------------------------------------------------
 let questionFiles = {};
@@ -1233,6 +1367,7 @@ loadStatus();
 loadCalls();
 loadAgents();
 loadSessionFiles();
+loadRuns();
 
 /* ---------- KB Flows (66-docx batch) ---------- */
 async function runKbPhase(endpoint, body) {

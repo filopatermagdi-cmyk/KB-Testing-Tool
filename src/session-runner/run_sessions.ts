@@ -83,6 +83,32 @@ function arg(name: string, def = ""): string {
     : def;
 }
 const has = (name: string): boolean => process.argv.includes(`--${name}`);
+
+// Every value of a repeatable flag: --file a.json --file b.json → [a, b].
+function argAll(name: string): string[] {
+  return process.argv.flatMap((a, i) => {
+    const v = process.argv[i + 1];
+    return a === `--${name}` && v && !v.startsWith("--") ? [v] : [];
+  });
+}
+
+// Concatenate sessions files in order; a session_id seen twice is skipped so
+// results, run folders and capture stay one-to-one.
+function loadSessions(paths: string[]): Session[] {
+  const seen = new Set<string>();
+  const out: Session[] = [];
+  for (const p of paths) {
+    for (const s of JSON.parse(fs.readFileSync(p, "utf8")) as Session[]) {
+      if (seen.has(s.session_id)) {
+        console.warn(`  [skip] duplicate session_id ${s.session_id} in ${path.basename(p)}`);
+        continue;
+      }
+      seen.add(s.session_id);
+      out.push(s);
+    }
+  }
+  return out;
+}
 const HEADED = has("headed");
 
 function intEnv(name: string, def: number): number {
@@ -469,17 +495,19 @@ async function runSession(session: Session, callrunnerDir: string): Promise<Sess
 }
 
 async function main(): Promise<void> {
-  const fileArg = arg("file", "");
-  const sessionsPath = fileArg ? path.resolve(ROOT, fileArg) : SESSIONS_PATH;
+  // --file may repeat: sessions from every file run as one pool / one report.
+  const fileArgs = argAll("file");
+  const sessionsPaths = fileArgs.length ? fileArgs.map((f) => path.resolve(ROOT, f)) : [SESSIONS_PATH];
 
-  if (!fs.existsSync(sessionsPath)) {
-    console.error(`No sessions file found at ${sessionsPath} — run build-sessions first.`);
+  const missingPath = sessionsPaths.find((p) => !fs.existsSync(p));
+  if (missingPath) {
+    console.error(`No sessions file found at ${missingPath} — run build-sessions first.`);
     process.exitCode = 1;
     return;
   }
   const callrunnerDir = resolveCallrunner();
 
-  let sessions: Session[] = JSON.parse(fs.readFileSync(sessionsPath, "utf8"));
+  let sessions: Session[] = loadSessions(sessionsPaths);
   const only = arg("sessions", "");
   if (only) {
     const langs = only.split(",").map((x) => x.trim().toLowerCase());
