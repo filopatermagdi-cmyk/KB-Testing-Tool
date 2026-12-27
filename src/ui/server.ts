@@ -126,6 +126,12 @@ const CONFIG_DOCS: Record<string, string> = {
   RELAY_URL: "Relay WebSocket URL - same as WS_URL when running the WS runner.",
   WS_TOKEN: "WebSocket relay token/JWT - refreshed automatically by --auto-token (per env).",
   WS_MODE: "WS message mode: text (relay) or audio (raw socket).",
+  WS_CHAT_TYPE: "Handshake chatType, default chat_assistant (empty = omit).",
+  WS_AUDIO_CODEC: "Handshake audioCodec, default opus (empty = omit).",
+  WS_SESSION_MODE: "Handshake sessionMode, default chat (empty = omit).",
+  WS_RECEIVE_SPEECH: "Handshake receive_speech_response: true/false, default false (empty = omit).",
+  WS_AGENT_CONFIG_AR: 'Handshake agentConfig for Arabic, JSON - default {"language":"ARABIC","dialect":"JORDANIAN"} (empty = omit).',
+  WS_AGENT_CONFIG_EN: 'Handshake agentConfig for English, JSON - default {"language":"ENGLISH","dialect":null} (empty = omit).',
   WS_SETTLE_MS: "How long to wait for a reply to settle per WS turn (ms).",
   WS_TURN_TIMEOUT_MS: "Hard timeout for one WS turn (ms); longer questions need more headroom.",
   WS_INTER_TURN_MS: "Pause between WS turns (ms).",
@@ -184,6 +190,7 @@ const CONFIG_GROUPS: { header: string; keys: string[] }[] = [
     keys: [
       "APP_URL", "LOGIN_PATH", "APP_LOCALE", "ZILLA_AGENT_ID_AR", "ZILLA_AGENT_ID_EN",
       "WS_URL", "RELAY_URL", "WS_TOKEN", "WS_MODE",
+      "WS_CHAT_TYPE", "WS_AUDIO_CODEC", "WS_SESSION_MODE", "WS_RECEIVE_SPEECH", "WS_AGENT_CONFIG_AR", "WS_AGENT_CONFIG_EN",
       "WS_SETTLE_MS", "WS_TURN_TIMEOUT_MS", "WS_INTER_TURN_MS", "WS_CONFIRM_MS",
       "WS_CONNECT_TIMEOUT_MS", "WS_CONNECT_ATTEMPTS", "WS_CONNECT_STAGGER_MS", "WS_SESSION_ATTEMPTS",
     ],
@@ -411,12 +418,30 @@ function listRuns(limit = 20): any[] {
 const baseSessionId = (id: string): string => id.replace(/#\d+$/, "");
 
 // The run report doesn't record its sessions file — find the one holding every id.
-function findSessionsFile(ids: string[]): string | null {
+// RAM guard + launch stagger only matter when each session is a browser:
+// CallRunner ("ui") reads LAUNCH_STAGGER_MS, the web-chat mode ("chat") runs in
+// the WS runner, which staggers by WS_CONNECT_STAGGER_MS. ws/relay keep defaults.
+function browserModeEnv(mode: string, minRam: number, stagger: number): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (mode !== "ui" && mode !== "chat") return env;
+  if (Number.isFinite(minRam) && minRam > 0) env.MIN_FREE_RAM_GB = String(minRam);
+  if (Number.isFinite(stagger) && stagger >= 0) env[mode === "ui" ? "LAUNCH_STAGGER_MS" : "WS_CONNECT_STAGGER_MS"] = String(stagger);
+  return env;
+}
+
+// The sessions files that together hold every id (a run may span several
+// sub-topics); null if any id is in none of them.
+function findSessionsFiles(ids: string[]): string[] | null {
+  const left = new Set(ids);
+  const found: string[] = [];
   for (const files of Object.values(listSessionFiles())) {
     for (const f of files) {
       const sessions = readJson(path.join(DATA_DIR, f.file)) || [];
-      const have = new Set(sessions.map((s: any) => s.session_id));
-      if (ids.every((id) => have.has(id))) return `data/${f.file}`;
+      const hits = sessions.filter((s: any) => left.has(s.session_id));
+      if (!hits.length) continue;
+      for (const s of hits) left.delete(s.session_id);
+      found.push(`data/${f.file}`);
+      if (!left.size) return found;
     }
   }
   return null;
@@ -871,7 +896,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/api/run-sessions") {
       const body = JSON.parse(await readBody(req));
-      const file = String(body.file || "").trim();
+      // files: one or more sub-topic sessions files (relative to data/); file: legacy single
+      const files: string[] = (Array.isArray(body.files) ? body.files : [body.file])
+        .map((f: unknown) => String(f || "").trim())
+        .filter(Boolean);
       const lang = String(body.lang || "").trim();
       const totalAr = String(body.totalAr || "0").trim();
       const totalEn = String(body.totalEn || "0").trim();
@@ -883,13 +911,13 @@ const server = http.createServer(async (req, res) => {
       const minRam = parseFloat(String(body.minRam || ""));
       const stagger = parseInt(String(body.stagger || ""), 10);
 
-      if (!file) {
+      if (!files.length || files.some((f) => f.includes(".."))) {
         res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("missing file");
+        res.end(files.length ? "bad file" : "missing file");
         return;
       }
 
-      const args: string[] = ["--file", `data/${file}`];
+      const args: string[] = files.flatMap((f) => ["--file", `data/${f}`]);
       if (lang && lang !== "all") args.push("--sessions", lang);
       args.push("--concurrent-ar", concurrentAr);
       args.push("--concurrent-en", concurrentEn);
@@ -897,12 +925,12 @@ const server = http.createServer(async (req, res) => {
       if (parseInt(totalEn) > 0) args.push("--total-en", totalEn);
       if (parseInt(repeatArg) > 1) args.push("--repeat", repeatArg);
       if (autoToken && (mode === "ws" || mode === "relay")) args.push("--auto-token");
-      const extraEnv: Record<string, string> = {};
-      if (Number.isFinite(minRam) && minRam > 0) extraEnv.MIN_FREE_RAM_GB = String(minRam);
-      if (Number.isFinite(stagger) && stagger >= 0) extraEnv.LAUNCH_STAGGER_MS = String(stagger);
+      const extraEnv = browserModeEnv(mode, minRam, stagger);
 
       if (mode === "ui") {
         runPhase("runSessions", args, res, extraEnv);
+      } else if (mode === "chat") {
+        runPhase("runSessionsWs", [...args, "--browser-chat"], res, extraEnv);
       } else if (mode === "relay") {
         const relayUrl = process.env.RELAY_URL || readEnv().values.RELAY_URL || "";
         if (!relayUrl) {
@@ -928,25 +956,22 @@ const server = http.createServer(async (req, res) => {
       if (!run) return fail("run not found: " + runFile);
       const failedIds = [...new Set<string>((run.results || []).filter((r: any) => !r.passed).map((r: any) => baseSessionId(r.session_id)))];
       if (!failedIds.length) return fail("this run has no failed sessions");
-      const sessionsFile = findSessionsFile(failedIds);
-      if (!sessionsFile) return fail("no sessions file under data/sessions/ contains all of: " + failedIds.join(", "));
+      const sessionsFiles = findSessionsFiles(failedIds);
+      if (!sessionsFiles) return fail("no sessions files under data/sessions/ contain all of: " + failedIds.join(", "));
 
       // Same mode and per-language concurrency as the original run
-      // (types seen: sliding-/batch-relay, sliding-/batch-/plain-/shared-ws, batch, mixed[-slot]).
+      // (types seen: sliding-browser-chat, sliding-/batch-relay, sliding-/batch-/plain-/shared-ws,
+      // batch, mixed[-slot]). Check browser-chat first: "browser" contains "ws".
       const type = String(run.scheduling?.type || "");
-      const mode = /relay/.test(type) ? "relay" : /ws/.test(type) ? "ws" : "ui";
+      const mode = /browser-chat/.test(type) ? "chat" : /relay/.test(type) ? "relay" : /ws/.test(type) ? "ws" : "ui";
       const args = [
-        "--file", sessionsFile,
+        ...sessionsFiles.flatMap((f) => ["--file", f]),
         "--sessions", failedIds.join(","),
         "--concurrent-ar", String(run.scheduling?.concurrentAR || 1),
         "--concurrent-en", String(run.scheduling?.concurrentEN || 1),
       ];
-      if (body.autoToken === true && mode !== "ui") args.push("--auto-token");
-      const extraEnv: Record<string, string> = {};
-      const minRam = parseFloat(String(body.minRam || ""));
-      const stagger = parseInt(String(body.stagger || ""), 10);
-      if (Number.isFinite(minRam) && minRam > 0) extraEnv.MIN_FREE_RAM_GB = String(minRam);
-      if (Number.isFinite(stagger) && stagger >= 0) extraEnv.LAUNCH_STAGGER_MS = String(stagger);
+      if (body.autoToken === true && (mode === "ws" || mode === "relay")) args.push("--auto-token");
+      const extraEnv = browserModeEnv(mode, parseFloat(String(body.minRam || "")), parseInt(String(body.stagger || ""), 10));
 
       const merge = (rerunReport: string): string => {
         const merged = mergeRerun(runFile, rerunReport);
@@ -955,6 +980,8 @@ const server = http.createServer(async (req, res) => {
       };
       if (mode === "ui") {
         runPhase("runSessions", args, res, extraEnv, merge);
+      } else if (mode === "chat") {
+        runPhase("runSessionsWs", [...args, "--browser-chat"], res, extraEnv, merge);
       } else if (mode === "relay") {
         const relayUrl = process.env.RELAY_URL || readEnv().values.RELAY_URL || "";
         if (!relayUrl) return fail("RELAY_URL is not set in .env");

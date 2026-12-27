@@ -147,6 +147,9 @@
   .eval-banner { font-size: 12px; color: var(--muted); margin-top: 8px; }
   .sr-mode { padding: 6px 14px; border-radius: 8px; font-size: 12px; font-weight: 700; background: var(--surface); color: var(--muted); border: 1px solid var(--border); cursor: pointer; transition: all .2s; opacity: 0.5; }
   .sr-mode:hover { border-color: var(--accent); color: var(--text); opacity: 0.8; }
+  .sr-subs { display: flex; flex-direction: column; gap: 4px; }
+  .import-row .sr-subs label { width: auto; display: flex; align-items: center; gap: 8px; font-weight: 400; cursor: pointer; }
+  .sr-subs input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); }
   .sr-mode.active { background: var(--accent-dark); color: #fff; border-color: var(--accent-dark); opacity: 1; box-shadow: 0 0 10px var(--accent-glow); }
 
   /* ---- calls tabs ---- */
@@ -391,15 +394,16 @@
           <button id="sr-mode-ws" class="sr-mode" data-mode="ws">🔌 Direct WebSocket</button>
           <button id="sr-mode-relay" class="sr-mode" data-mode="relay">🔁 Relay</button>
           <button id="sr-mode-ui" class="sr-mode active" data-mode="ui">🌐 Browser (CallRunner)</button>
+          <button id="sr-mode-chat" class="sr-mode" data-mode="chat" title="Types each question into the real web chat (Agents → Test) in Chromium">💬 Browser (Chat)</button>
         </div>
       </div>
       <div class="import-row">
         <label>Topic</label>
         <select id="sr-topic"></select>
       </div>
-      <div class="import-row">
-        <label>Sub-topic</label>
-        <select id="sr-subtopic"></select>
+      <div class="import-row" style="align-items:flex-start">
+        <label>Sub-topics</label>
+        <div id="sr-subtopics" class="sr-subs"></div>
       </div>
       <div class="import-row">
         <label>Language</label>
@@ -426,7 +430,7 @@
         <input type="checkbox" id="sr-auto-token" checked style="width:18px;height:18px;accent-color:var(--accent)" />
         <span class="note">Login & refresh WS_TOKEN before running (needs ZILLA_EMAIL + ZILLA_PASSWORD in .env)</span>
       </div>
-      <div class="import-row">
+      <div class="import-row" id="sr-browser-opts">
         <label>Min free RAM (GB)</label>
         <input type="number" id="sr-min-ram" value="1.5" min="0.2" step="0.1" style="width:60px" title="Don't launch a new call when free RAM drops below this — the runner waits (memory guard)" />
         <label style="width:auto;margin-left:16px">Launch stagger (ms)</label>
@@ -964,45 +968,63 @@ async function loadSessionFiles() {
 
 function updateSrSubtopics() {
   const topic = $("sr-topic").value;
-  const subSel = $("sr-subtopic");
-  subSel.innerHTML = '<option value="">(select sub-topic)</option>';
-  if (!topic || !sessionFiles[topic]) return;
+  const box = $("sr-subtopics");
+  box.innerHTML = "";
+  if (!topic || !sessionFiles[topic]) { updateSrInfo(); return; }
   for (const f of sessionFiles[topic]) {
-    const o = document.createElement("option");
-    o.value = f.file;
-    o.textContent = `${f.name} — ${f.totalSessions} sessions (${f.arSessions} ar + ${f.enSessions} en), ${f.totalQuestions} questions`;
-    subSel.appendChild(o);
+    const lbl = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = f.file;
+    cb.addEventListener("change", updateSrInfo);
+    lbl.append(cb, `${f.name} — ${f.totalSessions} sessions (${f.arSessions} ar + ${f.enSessions} en), ${f.totalQuestions} questions`);
+    box.appendChild(lbl);
   }
   updateSrInfo();
 }
 
+// Checked sub-topic files, in list order (= run order).
+function srSelectedFiles() {
+  return [...document.querySelectorAll("#sr-subtopics input:checked")].map((cb) => cb.value);
+}
+
 function updateSrInfo() {
-  const file = $("sr-subtopic").value;
+  const files = srSelectedFiles();
   const lang = $("sr-lang").value;
   const concAr = parseInt($("sr-concurrent-ar").value) || 1;
   const concEn = parseInt($("sr-concurrent-en").value) || 1;
   const repeat = Math.max(parseInt($("sr-repeat").value) || 1, 1);
   const info = $("sr-info");
-  if (!file) { info.textContent = "Select a sub-topic to see details."; return; }
+  if (!files.length) { info.textContent = "Select one or more sub-topics to see details."; return; }
   const topic = $("sr-topic").value;
-  const f = sessionFiles[topic]?.find((x) => x.file === file);
-  if (!f) return;
+  const picked = (sessionFiles[topic] || []).filter((x) => files.includes(x.file));
+  if (!picked.length) return;
+  const sum = (k) => picked.reduce((n, f) => n + (f[k] || 0), 0);
+  const arSessions = sum("arSessions"), enSessions = sum("enSessions");
+  const totalSessions = sum("totalSessions"), totalQuestions = sum("totalQuestions");
   const totalAr = parseInt($("sr-total-ar").value) || 0;
   const totalEn = parseInt($("sr-total-en").value) || 0;
-  let arCount = totalAr > 0 ? Math.min(totalAr, f.arSessions) : f.arSessions;
-  let enCount = totalEn > 0 ? Math.min(totalEn, f.enSessions) : f.enSessions;
+  let arCount = totalAr > 0 ? Math.min(totalAr, arSessions) : arSessions;
+  let enCount = totalEn > 0 ? Math.min(totalEn, enSessions) : enSessions;
   if (lang === "ar") { enCount = 0; }
   else if (lang === "en") { arCount = 0; }
   const total = (arCount + enCount) * repeat;
   const batches = Math.max(Math.ceil(arCount / concAr), Math.ceil(enCount / concEn));
-  const modeLabel = srMode === "ws" ? "Direct WebSocket" : srMode === "relay" ? "Relay" : "Browser (CallRunner)";
-  const perSession = f.totalSessions ? f.totalQuestions / f.totalSessions : 0;
-  info.textContent = `${modeLabel} — ${total} call(s) (AR:${arCount} conc:${concAr} + EN:${enCount} conc:${concEn})${repeat > 1 ? ` ×${repeat} repeat` : ""} — ~${batches} wave(s) — ~${Math.round(total * perSession)} questions (${+perSession.toFixed(1)}/session)`;
+  const modeLabel = srMode === "ws" ? "Direct WebSocket" : srMode === "relay" ? "Relay" : srMode === "chat" ? "Browser (Chat)" : "Browser (CallRunner)";
+  const perSession = totalSessions ? totalQuestions / totalSessions : 0;
+  // The runner caps concurrency at the session count per language (before repeat).
+  const effConc = Math.min(concAr, arCount) + Math.min(concEn, enCount);
+  info.textContent = `${modeLabel} — ${picked.length} sub-topic(s) — ${total} call(s) (AR:${arCount} conc:${concAr} + EN:${enCount} conc:${concEn})${repeat > 1 ? ` ×${repeat} repeat` : ""} — up to ${effConc} at once — ~${batches} wave(s) — ~${Math.round(total * perSession)} questions (${+perSession.toFixed(1)}/session)`;
+}
+
+function updateSrModeOpts() {
+  // each session is a real browser in both browser modes
+  $("sr-browser-opts").style.display = srMode === "ui" || srMode === "chat" ? "" : "none";
 }
 
 async function runSessionRunner() {
-  const file = $("sr-subtopic").value;
-  if (!file) { $("sr-status").textContent = "Pick a sub-topic first"; return; }
+  const files = srSelectedFiles();
+  if (!files.length) { $("sr-status").textContent = "Pick at least one sub-topic first"; return; }
   srRunning = true;
   $("sr-run").disabled = true;
   $("sr-stop").disabled = false;
@@ -1013,7 +1035,7 @@ async function runSessionRunner() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        file,
+        files,
         lang: $("sr-lang").value,
         totalAr: $("sr-total-ar").value,
         totalEn: $("sr-total-en").value,
@@ -1063,11 +1085,12 @@ document.querySelectorAll(".sr-mode").forEach((btn) => {
     document.querySelectorAll(".sr-mode").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     srMode = btn.dataset.mode;
+    updateSrModeOpts();
     updateSrInfo();
   });
 });
+updateSrModeOpts();
 $("sr-topic").addEventListener("change", updateSrSubtopics);
-$("sr-subtopic").addEventListener("change", updateSrInfo);
 $("sr-lang").addEventListener("change", updateSrInfo);
 $("sr-total-ar").addEventListener("input", updateSrInfo);
 $("sr-total-en").addEventListener("input", updateSrInfo);

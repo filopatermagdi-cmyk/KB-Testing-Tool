@@ -39,6 +39,60 @@
       ],
       "total": 819
     },
+    "Final BAE": {
+      "sub_topics": [
+        {
+          "sub_topic": "AR-patch-1",
+          "file": "questions/Final BAE/AR-patch-1.json",
+          "ar": 965,
+          "en": 0,
+          "total": 965
+        },
+        {
+          "sub_topic": "AR-patch-2",
+          "file": "questions/Final BAE/AR-patch-2.json",
+          "ar": 966,
+          "en": 0,
+          "total": 966
+        },
+        {
+          "sub_topic": "AR-patch-3",
+          "file": "questions/Final BAE/AR-patch-3.json",
+          "ar": 1203,
+          "en": 0,
+          "total": 1203
+        },
+        {
+          "sub_topic": "EN-patch-1",
+          "file": "questions/Final BAE/EN-patch-1.json",
+          "ar": 0,
+          "en": 962,
+          "total": 962
+        },
+        {
+          "sub_topic": "EN-patch-2",
+          "file": "questions/Final BAE/EN-patch-2.json",
+          "ar": 0,
+          "en": 965,
+          "total": 965
+        },
+        {
+          "sub_topic": "EN-patch-3",
+          "file": "questions/Final BAE/EN-patch-3.json",
+          "ar": 0,
+          "en": 1203,
+          "total": 1203
+        },
+        {
+          "sub_topic": "failed-QE",
+          "file": "questions/Final BAE/failed-QE.json",
+          "ar": 113,
+          "en": 0,
+          "total": 113
+        }
+      ],
+      "total": 6377
+    },
     "General": {
       "sub_topics": [
         {
@@ -2025,6 +2079,37 @@
         }
       ],
       "total": 868
+    },
+    "SPL23-11": {
+      "sub_topics": [
+        {
+          "sub_topic": "SPL23-11",
+          "file": "questions/SPL23-11/SPL23-11.json",
+          "ar": 125,
+          "en": 125,
+          "total": 250
+        }
+      ],
+      "total": 250
+    },
+    "testing latency": {
+      "sub_topics": [
+        {
+          "sub_topic": "baeLatency",
+          "file": "questions/testing latency/baeLatency.json",
+          "ar": 113,
+          "en": 0,
+          "total": 113
+        },
+        {
+          "sub_topic": "baeLatency2",
+          "file": "questions/testing latency/baeLatency2.json",
+          "ar": 1203,
+          "en": 0,
+          "total": 1203
+        }
+      ],
+      "total": 1316
     }
   }
 }

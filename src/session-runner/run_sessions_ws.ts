@@ -22,6 +22,7 @@ import path from "path";
 import os from "os";
 import dotenv from "dotenv";
 import WebSocket from "ws";
+import { openBrowserChat, startBrowserChat, stopBrowserChat } from "./browser_chat";
 
 dotenv.config();
 
@@ -92,6 +93,29 @@ const WS_SESSION_ATTEMPTS = intEnv("WS_SESSION_ATTEMPTS", 3);
 // Sent as `chatType` in the handshake alongside agentId + token. Defaults to
 // "chat_assistant"; set WS_CHAT_TYPE= (empty) in .env to omit the field.
 const WS_CHAT_TYPE = process.env.WS_CHAT_TYPE ?? "chat_assistant";
+// --browser-chat: drive the real web chat page in Chromium instead of opening
+// our own socket (see browser_chat.ts). The page does its own handshake.
+const BROWSER_CHAT = process.argv.includes("--browser-chat");
+// The rest of the handshake the Zilla web chat sends (copied from its browser
+// handshake): agentConfig {language, dialect}, audioCodec,
+// receive_speech_response, sessionMode. Set any of these to empty in .env to
+// omit that field. agentConfig is JSON per language.
+const WS_AUDIO_CODEC = process.env.WS_AUDIO_CODEC ?? "opus";
+const WS_SESSION_MODE = process.env.WS_SESSION_MODE ?? "chat";
+const WS_RECEIVE_SPEECH = process.env.WS_RECEIVE_SPEECH ?? "false";
+function jsonEnv(name: string, def: string): unknown {
+  const raw = process.env[name] ?? def;
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error(`${name} must be JSON, e.g. {"language":"ARABIC","dialect":"JORDANIAN"} — got: ${raw}`);
+  }
+}
+const WS_AGENT_CONFIG: Record<"ar" | "en", unknown> = {
+  ar: jsonEnv("WS_AGENT_CONFIG_AR", '{"language":"ARABIC","dialect":"JORDANIAN"}'),
+  en: jsonEnv("WS_AGENT_CONFIG_EN", '{"language":"ENGLISH","dialect":null}'),
+};
 // Random stagger (ms) applied before the first connect of a session and
 // between retries, so a whole batch doesn't hammer the proxy at once.
 const WS_CONNECT_STAGGER_MS = intEnv("WS_CONNECT_STAGGER_MS", 2500);
@@ -192,6 +216,32 @@ function arg(name: string, def = ""): string {
     : def;
 }
 
+// Every value of a repeatable flag: --file a.json --file b.json → [a, b].
+function argAll(name: string): string[] {
+  return process.argv.flatMap((a, i) => {
+    const v = process.argv[i + 1];
+    return a === `--${name}` && v && !v.startsWith("--") ? [v] : [];
+  });
+}
+
+// Concatenate sessions files in order; a session_id seen twice is skipped so
+// results, run folders and capture stay one-to-one.
+function loadSessions(paths: string[]): Session[] {
+  const seen = new Set<string>();
+  const out: Session[] = [];
+  for (const p of paths) {
+    for (const s of JSON.parse(fs.readFileSync(p, "utf8")) as Session[]) {
+      if (seen.has(s.session_id)) {
+        console.warn(`  [skip] duplicate session_id ${s.session_id} in ${path.basename(p)}`);
+        continue;
+      }
+      seen.add(s.session_id);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
 // WS_TOKEN takes precedence over the URL path token (needed for the new
 // intella.digital proxy which requires a full JWT instead of the short token).
 function resolveToken(): string {
@@ -262,6 +312,19 @@ function agentIdFor(session: Session): string {
   if (session.agent_id) return session.agent_id;
   const byLang = session.language === "ar" ? "ZILLA_AGENT_ID_AR" : "ZILLA_AGENT_ID_EN";
   return process.env[byLang] || "";
+}
+
+// Handshake = the web chat's fields (see WS_AUDIO_CODEC etc.) plus our token.
+function handshakeFor(session: Session, agentId: string, token: string): Record<string, unknown> {
+  const lang = session.language === "en" ? "en" : "ar";
+  const hs: Record<string, unknown> = { agentId };
+  if (token) hs.token = token;
+  if (WS_AGENT_CONFIG[lang]) hs.agentConfig = WS_AGENT_CONFIG[lang];
+  if (WS_AUDIO_CODEC) hs.audioCodec = WS_AUDIO_CODEC;
+  if (WS_CHAT_TYPE) hs.chatType = WS_CHAT_TYPE;
+  if (WS_RECEIVE_SPEECH) hs.receive_speech_response = WS_RECEIVE_SPEECH === "true";
+  if (WS_SESSION_MODE) hs.sessionMode = WS_SESSION_MODE;
+  return hs;
 }
 
 async function refreshToken(): Promise<void> {
@@ -349,7 +412,7 @@ function runSessionOverWs(session: Session, agentId: string): Promise<TurnOutcom
       );
       return;
     }
-    if (!WS_URL) {
+    if (!WS_URL && !BROWSER_CHAT) {
       resolve(
         session.messages.map((m) => ({
           question_id: m.question_id,
@@ -369,7 +432,10 @@ function runSessionOverWs(session: Session, agentId: string): Promise<TurnOutcom
 
     let ws: WebSocket;
     try {
-      ws = await connectWithRetry(session.session_id);
+      // BrowserChatSocket implements the on/send/readyState/close subset used below.
+      ws = BROWSER_CHAT
+        ? ((await openBrowserChat(agentId)) as unknown as WebSocket)
+        : await connectWithRetry(session.session_id);
     } catch (e) {
       const err = (e as Error).message;
       for (const m of session.messages) {
@@ -513,7 +579,8 @@ function runSessionOverWs(session: Session, agentId: string): Promise<TurnOutcom
         sentences.push(msg.llm_message_sentence);
         armSettle();
         notifyFrames();
-      } else if (msg.chunk) {
+      } else if (msg.chunk || msg.packets) {
+        // audio frame: pcm16 {audio_id, chunk, seq} or opus {audio_id, codec, packets, seq}
         if (firstFrameAt === null) firstFrameAt = Date.now();
         armSettle();
         notifyFrames();
@@ -656,10 +723,22 @@ function runSessionOverWs(session: Session, agentId: string): Promise<TurnOutcom
     // run the turns directly. Connection-open failures are handled above by the
     // retry loop; mid-session drops are covered by the hard turn timeouts.
     try {
-      ws.send(JSON.stringify(WS_CHAT_TYPE ? { agentId, token, chatType: WS_CHAT_TYPE } : { agentId, token }));
+      if (BROWSER_CHAT) {
+        console.log(`[${session.session_id}] web chat open (agentId=${agentId || "<empty>"}) — the page sent its own handshake`);
+        runTurns()
+          .catch((e) => {
+            fatalError = `runner error: ${(e as Error).message}`;
+          })
+          .finally(finish);
+        return;
+      }
+      const hs = handshakeFor(session, agentId, token);
+      ws.send(JSON.stringify(hs));
       ws.send(JSON.stringify({ type: "session", sessionId: session.session_id }));
+      // Field names only for secrets — never log the token value.
       console.log(
-        `[${session.session_id}] ws open → handshake sent (agentId=${agentId || "<empty>"}, chatType=${WS_CHAT_TYPE || "<omitted>"})`
+        `[${session.session_id}] ws open → handshake sent (agentId=${agentId || "<empty>"}, ` +
+          `fields: ${Object.keys(hs).join(", ")})`
       );
     } catch (e) {
       fatalError = `handshake send failed: ${(e as Error).message}`;
@@ -681,28 +760,36 @@ function runSessionOverWs(session: Session, agentId: string): Promise<TurnOutcom
       .catch((e) => {
         fatalError = `runner error: ${(e as Error).message}`;
       })
-      .finally(() => {
-        for (const m of session.messages) {
-          if (!outcomes.find((o) => o.question_id === m.question_id)) {
-            outcomes.push({
-              question_id: m.question_id,
-              question: m.question,
-              answerText: "",
-              responded: false,
-              latencyMs: null,
-              sessionIdFromServer,
-              error: fatalError || "not attempted (connection closed early)",
-            });
-          }
+      .finally(finish);
+
+    function finish(): void {
+      for (const m of session.messages) {
+        if (!outcomes.find((o) => o.question_id === m.question_id)) {
+          outcomes.push({
+            question_id: m.question_id,
+            question: m.question,
+            answerText: "",
+            responded: false,
+            latencyMs: null,
+            sessionIdFromServer,
+            error: fatalError || "not attempted (connection closed early)",
+          });
         }
-        settled = true;
-        try {
-          ws.close();
-        } catch {
-          /* already closing */
-        }
-        resolve(outcomes);
-      });
+      }
+      settled = true;
+      let closing: unknown;
+      try {
+        // Close like the web chat's End button: Zilla only saves the conversation
+        // (history + DB) on 1000 "client_hangup"; a bare close() is treated as a
+        // drop and never shows up.
+        closing = ws.close(1000, "client_hangup");
+      } catch {
+        /* already closing */
+      }
+      // Browser chat returns a promise that settles once its tab is closed —
+      // hold the pool slot until then so tabs never pile up. ws returns void.
+      Promise.resolve(closing).finally(() => resolve(outcomes));
+    }
   });
 }
 
@@ -801,7 +888,10 @@ async function runSession(session: Session): Promise<SessionResult> {
     checks,
     flags: { zillaReply: replies > 0, transcriptSaved: true, recordingUrl: false },
     latency: { maxMs, avgMs },
-    transcriptMatch: { result: "N/A", reason: "direct WebSocket run — no browser transcript to compare" },
+    transcriptMatch: {
+      result: "N/A",
+      reason: BROWSER_CHAT ? "web chat run — answers read from the page's socket" : "direct WebSocket run — no browser transcript to compare",
+    },
     liveTranscript: buildTranscript(outcomes),
     ...(sourceFilesUsed.length ? { sourceFilesUsed } : {}),
     ...(sourceFilesByTurn.length ? { sourceFilesByTurn } : {}),
@@ -845,8 +935,9 @@ async function pool<T>(tasks: Array<() => Promise<T>>, limit: number): Promise<T
 }
 
 async function main(): Promise<void> {
-  const fileArg = arg("file", "");
-  const sessionsPath = fileArg ? path.resolve(ROOT, fileArg) : SESSIONS_PATH;
+  // --file may repeat: sessions from every file run as one pool / one report.
+  const fileArgs = argAll("file");
+  const sessionsPaths = fileArgs.length ? fileArgs.map((f) => path.resolve(ROOT, f)) : [SESSIONS_PATH];
 
   // Refresh the WS token BEFORE opening any connection when asked to. Without
   // this the runner only ever uses the WS_TOKEN captured at startup, which
@@ -855,18 +946,19 @@ async function main(): Promise<void> {
     await refreshToken();
   }
 
-  if (!fs.existsSync(sessionsPath)) {
-    console.error(`No sessions file found at ${sessionsPath} — run build-sessions first.`);
+  const missingPath = sessionsPaths.find((p) => !fs.existsSync(p));
+  if (missingPath) {
+    console.error(`No sessions file found at ${missingPath} — run build-sessions first.`);
     process.exitCode = 1;
     return;
   }
-  if (!WS_URL) {
+  if (!WS_URL && !BROWSER_CHAT) {
     console.error(`WS_URL is not set in .env — see ZIILA_WEBSOCKET_INTEGRATION.pdf for the expected format.`);
     process.exitCode = 1;
     return;
   }
 
-  let sessions: Session[] = JSON.parse(fs.readFileSync(sessionsPath, "utf8"));
+  let sessions: Session[] = loadSessions(sessionsPaths);
   const only = arg("sessions", "");
   if (only) {
     const langs = only.split(",").map((x) => x.trim().toLowerCase());
@@ -930,12 +1022,16 @@ async function main(): Promise<void> {
   const enQueueR = Array.from({ length: repeat }, (_, r) => r + 1).flatMap((r) => enQueue.map((s) => repeatSuffix(s, r)));
   const totalCalls = arQueueR.length + enQueueR.length;
 
-  const connKind = arg("url", "") ? "relay" : "direct";
+  const connKind = BROWSER_CHAT ? "browser-chat" : arg("url", "") ? "relay" : "direct";
   console.log(
-    `Running ${totalCalls} session call(s) (${arQueueR.length} AR + ${enQueueR.length} EN, repeat=${repeat}) over ${connKind} WebSocket ` +
-      `(${WS_URL.replace(/\/[^/]+$/, "/***")}) mode=${WS_MODE} — conc AR=${effAR} + EN=${effEN} (max ${maxConc})...`
+    `Running ${totalCalls} session call(s) (${arQueueR.length} AR + ${enQueueR.length} EN, repeat=${repeat}) over ` +
+      (BROWSER_CHAT
+        ? `the web chat page (${process.env.APP_URL || ""})`
+        : `${connKind} WebSocket (${WS_URL.replace(/\/[^/]+$/, "/***")}) mode=${WS_MODE}`) +
+      ` — conc AR=${effAR} + EN=${effEN} (max ${maxConc})...`
   );
 
+  if (BROWSER_CHAT) await startBrowserChat();
   const started = Date.now();
   const results: SessionResult[] = [];
 
@@ -952,6 +1048,7 @@ async function main(): Promise<void> {
     ...enQueueR.slice(effEN),
   ];
   const done = await pool(taskList.map((s) => (): Promise<SessionResult> => sessionWithStagger(s)), maxConc);
+  if (BROWSER_CHAT) await stopBrowserChat();
   results.push(...done);
   for (const r of done) {
     console.log(
@@ -968,7 +1065,7 @@ async function main(): Promise<void> {
     stamp,
     startedAt: new Date().toISOString(),
     scheduling: {
-      type: arg("url", "") ? "sliding-relay" : "sliding-ws",
+      type: BROWSER_CHAT ? "sliding-browser-chat" : arg("url", "") ? "sliding-relay" : "sliding-ws",
       concurrentAR: effAR,
       concurrentEN: effEN,
       maxConcurrent: maxConc,
